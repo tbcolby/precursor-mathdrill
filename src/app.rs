@@ -212,7 +212,7 @@ impl App {
         }
         y = match d.best_now() {
             Some(b) => {
-                let y = y + s.text(y, GlyphStyle::Bold, &"Your best here");
+                let y = y + s.text(y, GlyphStyle::Bold, "Your best here");
                 s.para(y, bottom, GlyphStyle::Small, &best_line(b))
             }
             None => s.para(y, bottom, GlyphStyle::Regular, "No score here yet. Quick answers and streaks earn extra points."),
