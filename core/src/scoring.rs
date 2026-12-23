@@ -25,6 +25,10 @@ pub fn points(difficulty: Difficulty, correct: bool, elapsed_ms: u64, streak: u3
     base + speed + streak_bonus
 }
 
+/// A session needs this many right for its average time to count: otherwise
+/// hammering Enter on wrong answers sets an unbeatable "fastest".
+pub const SPEED_NEEDS_CORRECT: u32 = 8;
+
 /// Best results for one (mode, difficulty). Each metric is tracked
 /// independently: a session that improves one never lowers another.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,7 +38,7 @@ pub struct Best {
     pub correct: u32,
     pub streak: u32,
     /// Fastest session average (ms per problem) among sessions with at
-    /// least one correct answer. `None` until there is one.
+    /// least [`SPEED_NEEDS_CORRECT`] right. `None` until there is one.
     pub fastest_avg_ms: Option<u32>,
 }
 
@@ -76,7 +80,7 @@ impl Best {
             self.streak = r.streak;
             imp.streak = true;
         }
-        if r.correct > 0 && self.fastest_avg_ms.is_none_or(|f| r.avg_ms < f) {
+        if r.correct >= SPEED_NEEDS_CORRECT && self.fastest_avg_ms.is_none_or(|f| r.avg_ms < f) {
             self.fastest_avg_ms = Some(r.avg_ms);
             imp.speed = true;
         }
@@ -128,6 +132,16 @@ impl Saved {
 
     pub fn best(&self, mode: Mode, difficulty: Difficulty) -> Option<&Best> {
         self.bests.iter().find(|e| e.mode == mode && e.difficulty == difficulty).map(|e| &e.best)
+    }
+
+    /// Bests in menu order, easiest first.
+    pub fn sorted(&self) -> Vec<&BestEntry> {
+        let mut v: Vec<&BestEntry> = self.bests.iter().collect();
+        v.sort_by_key(|b| {
+            let mode = Mode::ALL.iter().position(|m| *m == b.mode);
+            (mode, Difficulty::ALL.iter().position(|d| *d == b.difficulty))
+        });
+        v
     }
 
     pub fn record(&mut self, mode: Mode, difficulty: Difficulty, r: &SessionResult) -> Improved {
@@ -207,6 +221,26 @@ mod tests {
         let imp = b.record(&res(0, 0, 0, 0));
         assert_eq!(b.fastest_avg_ms, None);
         assert!(!imp.any());
+    }
+
+    /// Regression: one right and nine instant guesses held the speed record.
+    #[test]
+    fn guessing_fast_does_not_set_the_speed_record() {
+        let mut b = Best::default();
+        b.record(&res(20, 1, 1, 300));
+        assert_eq!(b.fastest_avg_ms, None);
+        assert!(b.record(&res(150, 8, 8, 2500)).speed);
+        assert_eq!(b.fastest_avg_ms, Some(2500));
+    }
+
+    #[test]
+    fn bests_list_in_menu_order() {
+        let mut s = Saved::default();
+        for (m, d) in [(Mode::Mixed, Difficulty::Easy), (Mode::ALL[2], Difficulty::Hard), (Mode::ALL[2], Difficulty::Easy)] {
+            s.record(m, d, &res(1, 1, 1, 1));
+        }
+        let got: Vec<_> = s.sorted().iter().map(|b| (b.mode, b.difficulty)).collect();
+        assert_eq!(got, [(Mode::ALL[2], Difficulty::Easy), (Mode::ALL[2], Difficulty::Hard), (Mode::Mixed, Difficulty::Easy)]);
     }
 
     #[test]

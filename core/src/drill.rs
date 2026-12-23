@@ -7,7 +7,12 @@ use precursor_appkit_core::entropy::Entropy;
 
 pub const PROBLEMS_PER_SESSION: usize = 10;
 /// Feedback screen auto-advances after this long.
-pub const FEEDBACK_MS: u64 = 1500;
+pub const FEEDBACK_MS: u64 = 1000;
+/// A miss stays up longer, so the right answer can sink in.
+pub const MISS_FEEDBACK_MS: u64 = 3500;
+/// Keys are ignored for this long when the results appear, so a held or
+/// repeated Enter can't skip them.
+pub const RESULTS_GUARD_MS: u64 = 600;
 /// Longest answer: sign plus six digits, always fits in i32.
 pub const MAX_ANSWER_CHARS: usize = 7;
 
@@ -22,9 +27,9 @@ pub enum Screen {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
+    Start,
     Mode,
     Difficulty,
-    Start,
     Best,
 }
 
@@ -63,6 +68,11 @@ pub struct Drill {
     pub mode: Mode,
     pub difficulty: Difficulty,
     pub saved: Saved,
+    /// What the running (or last) session drills. The menu selection can change
+    /// under it when another basis is opened.
+    pub session: (Mode, Difficulty),
+    /// The last session was the first ever for its mode and level.
+    pub first_here: bool,
     /// Selection or bests changed since the last [`Drill::take_dirty`].
     dirty: bool,
     /// Set when stored data can't be used; the shell refuses to save then.
@@ -77,6 +87,7 @@ pub struct Drill {
     pub total_ms: u64,
     problem_start: u64,
     feedback_start: u64,
+    results_start: u64,
     paused_at: Option<u64>,
     pub improved: Improved,
     pub status: String,
@@ -91,7 +102,9 @@ impl Drill {
         let saved = Saved::default();
         Drill {
             screen: Screen::Menu,
-            field: Field::Mode,
+            field: Field::Start,
+            session: (saved.mode, saved.difficulty),
+            first_here: false,
             mode: saved.mode,
             difficulty: saved.difficulty,
             saved,
@@ -106,6 +119,7 @@ impl Drill {
             total_ms: 0,
             problem_start: 0,
             feedback_start: 0,
+            results_start: 0,
             paused_at: None,
             improved: Improved::default(),
             status: String::new(),
@@ -191,7 +205,7 @@ impl Drill {
     pub fn tick<E: Entropy + ?Sized>(&mut self, now_ms: u64, e: &mut E) -> bool {
         if self.screen == Screen::Feedback
             && self.paused_at.is_none()
-            && now_ms.saturating_sub(self.feedback_start) >= FEEDBACK_MS
+            && now_ms.saturating_sub(self.feedback_start) >= self.feedback_ms()
         {
             self.advance(now_ms, e);
             return true;
@@ -199,16 +213,35 @@ impl Drill {
         false
     }
 
+    fn feedback_ms(&self) -> u64 {
+        if self.answered.last().is_some_and(|a| a.correct) { FEEDBACK_MS } else { MISS_FEEDBACK_MS }
+    }
+
+    /// Points on top of the base for answering now, and the most there could be.
+    pub fn speed_bonus(&self, now_ms: u64) -> (u32, u32) {
+        let base = self.session.1.base_points();
+        (points(self.session.1, true, self.elapsed_on_problem(now_ms), 1) - base, base)
+    }
+
     fn advance<E: Entropy + ?Sized>(&mut self, now_ms: u64, e: &mut E) {
         if self.answered.len() >= PROBLEMS_PER_SESSION {
-            self.finish();
+            self.finish(now_ms);
         } else {
             self.next_problem(now_ms, e);
         }
     }
 
     fn next_problem<E: Entropy + ?Sized>(&mut self, now_ms: u64, e: &mut E) {
-        match generate_for_mode(e, self.mode, self.difficulty) {
+        let mut next = generate_for_mode(e, self.session.0, self.session.1);
+        for _ in 0..20 {
+            match &next {
+                Ok(p) if self.answered.iter().any(|a| a.problem.same_sum(p)) => {
+                    next = generate_for_mode(e, self.session.0, self.session.1);
+                }
+                _ => break,
+            }
+        }
+        match next {
             Ok(p) => {
                 self.problem = Some(p);
                 self.answer.clear();
@@ -224,6 +257,7 @@ impl Drill {
     }
 
     fn start<E: Entropy + ?Sized>(&mut self, now_ms: u64, e: &mut E) {
+        self.session = (self.mode, self.difficulty);
         self.answered.clear();
         self.streak = 0;
         self.best_streak = 0;
@@ -246,7 +280,7 @@ impl Drill {
         } else {
             self.streak = 0;
         }
-        let pts = points(self.difficulty, correct, elapsed, self.streak);
+        let pts = points(self.session.1, correct, elapsed, self.streak);
         self.score = self.score.saturating_add(pts);
         self.total_ms = self.total_ms.saturating_add(elapsed);
         self.answered.push(Answered { problem, given, correct, points: pts });
@@ -254,14 +288,17 @@ impl Drill {
         self.screen = Screen::Feedback;
     }
 
-    fn finish(&mut self) {
+    fn finish(&mut self, now_ms: u64) {
         let r = SessionResult {
             score: self.score,
             correct: self.correct_count(),
             streak: self.best_streak,
             avg_ms: self.avg_ms(),
         };
-        self.improved = self.saved.record(self.mode, self.difficulty, &r);
+        let (mode, difficulty) = self.session;
+        self.first_here = self.saved.best(mode, difficulty).is_none();
+        self.improved = self.saved.record(mode, difficulty, &r);
+        self.results_start = now_ms;
         self.dirty = true;
         self.problem = None;
         self.screen = Screen::Results;
@@ -290,7 +327,19 @@ impl Drill {
                     self.abandon();
                 }
             }
-            Screen::Results | Screen::Best => {
+            Screen::Results => {
+                if now_ms.saturating_sub(self.results_start) < RESULTS_GUARD_MS {
+                    return Outcome::Stay;
+                }
+                if matches!(input, Input::Enter | Input::Char(' ')) {
+                    // Another ten of the same.
+                    (self.mode, self.difficulty) = self.session;
+                    self.start(now_ms, e);
+                } else if back {
+                    self.screen = Screen::Menu;
+                }
+            }
+            Screen::Best => {
                 if back || matches!(input, Input::Enter | Input::Char(' ')) {
                     self.screen = Screen::Menu;
                 }
@@ -308,7 +357,7 @@ impl Drill {
     }
 
     fn menu<E: Entropy + ?Sized>(&mut self, input: Input, back: bool, now_ms: u64, e: &mut E) -> Outcome {
-        const ORDER: [Field; 4] = [Field::Mode, Field::Difficulty, Field::Start, Field::Best];
+        const ORDER: [Field; 4] = [Field::Start, Field::Mode, Field::Difficulty, Field::Best];
         let idx = ORDER.iter().position(|f| *f == self.field).unwrap_or(0);
         match input {
             _ if back => return Outcome::Leave,
@@ -375,6 +424,9 @@ mod tests {
         let mut e = XorShift(1);
         assert!(!d.is_dirty());
         d.on_input(Input::Right, 0, &mut e);
+        assert!(!d.is_dirty(), "nothing to change on Start");
+        d.on_input(Input::Down, 0, &mut e);
+        d.on_input(Input::Right, 0, &mut e);
         assert_eq!(d.mode, Mode::Single(Operation::Subtract));
         assert!(d.is_dirty());
         d.on_input(Input::Down, 0, &mut e);
@@ -387,11 +439,15 @@ mod tests {
 
     #[test]
     fn start_is_reachable_with_arrows_regression() {
-        // Audit: wrong arrow codes made Start unreachable. Down, Down, Enter.
+        // Audit: wrong arrow codes made Start unreachable. It is now the first row,
+        // and arrows still lead back to it.
         let mut d = Drill::new();
         let mut e = XorShift(1);
+        assert_eq!(d.field, Field::Start);
         d.on_input(Input::Down, 0, &mut e);
         d.on_input(Input::Down, 0, &mut e);
+        d.on_input(Input::Up, 0, &mut e);
+        d.on_input(Input::Up, 0, &mut e);
         d.on_input(Input::Enter, 0, &mut e);
         assert_eq!(d.screen, Screen::Playing);
     }
@@ -425,9 +481,8 @@ mod tests {
     fn worse_session_does_not_lower_best() {
         let (mut d, mut e) = started();
         play(&mut d, &mut e, 1000, &[true; 10]);
-        d.on_input(Input::Enter, 0, &mut e); // results -> menu
-        d.field = Field::Start;
-        d.on_input(Input::Enter, 50_000, &mut e);
+        d.on_input(Input::Enter, 50_000, &mut e); // results -> again
+        assert_eq!(d.screen, Screen::Playing);
         play(&mut d, &mut e, 50_000, &[false; 10]);
         assert_eq!(d.best_now().unwrap().correct, 10);
         assert_eq!(d.best_now().unwrap().sessions, 2);
@@ -479,7 +534,8 @@ mod tests {
         assert!(!d.tick(100_000, &mut e));
         d.resume(100_000);
         assert!(!d.tick(100_000, &mut e));
-        assert!(d.tick(100_000 + 1000, &mut e));
+        assert!(!d.tick(100_000 + 499, &mut e));
+        assert!(d.tick(100_000 + 500, &mut e));
     }
 
     #[test]
@@ -561,6 +617,61 @@ mod tests {
         d.apply_saved(s).unwrap();
         assert_eq!((d.mode, d.difficulty), (Mode::Mixed, Difficulty::Hard));
         assert!(!d.is_dirty());
+    }
+
+    /// Regression: opening another basis mid-session swapped the menu selection
+    /// under the quiz, and the score was filed under the wrong operation.
+    #[test]
+    fn a_session_keeps_its_own_mode_when_saved_data_is_reloaded() {
+        let (mut d, mut e) = started();
+        d.apply_saved(Saved { mode: Mode::Mixed, difficulty: Difficulty::Hard, ..Saved::default() }).unwrap();
+        play(&mut d, &mut e, 1000, &[true; 10]);
+        assert!(d.answered.iter().all(|a| a.problem.operation == Operation::Add && a.points < 30));
+        assert!(d.saved.best(Mode::Single(Operation::Add), Difficulty::Easy).is_some());
+        assert!(d.saved.best(Mode::Mixed, Difficulty::Hard).is_none());
+    }
+
+    /// Regression: the same sum could come up twice in ten.
+    #[test]
+    fn no_sum_repeats_within_a_session() {
+        for seed in 1..60 {
+            let mut d = Drill::new();
+            let mut e = XorShift(seed);
+            d.on_input(Input::Enter, 0, &mut e);
+            play(&mut d, &mut e, 0, &[true; 10]);
+            for (i, a) in d.answered.iter().enumerate() {
+                assert!(d.answered[i + 1..].iter().all(|b| !a.problem.same_sum(&b.problem)), "seed {seed}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_miss_stays_up_longer() {
+        let (mut d, mut e) = started();
+        let p = d.problem.unwrap();
+        type_answer(&mut d, &mut e, p.answer + 1, 2000);
+        assert!(!d.tick(2000 + FEEDBACK_MS, &mut e));
+        assert!(d.tick(2000 + MISS_FEEDBACK_MS, &mut e));
+    }
+
+    #[test]
+    fn a_held_enter_cannot_skip_the_results() {
+        let (mut d, mut e) = started();
+        let now = play(&mut d, &mut e, 1000, &[true; 10]);
+        assert_eq!(d.screen, Screen::Results);
+        assert!(d.first_here);
+        d.on_input(Input::Enter, now + 50, &mut e);
+        assert_eq!(d.screen, Screen::Results);
+        d.on_input(Input::Delete, now + RESULTS_GUARD_MS, &mut e);
+        assert_eq!(d.screen, Screen::Menu);
+    }
+
+    #[test]
+    fn speed_bonus_counts_down() {
+        let (d, _) = started();
+        assert_eq!(d.speed_bonus(1000), (10, 10));
+        assert_eq!(d.speed_bonus(6000), (5, 10));
+        assert_eq!(d.speed_bonus(60_000), (0, 10));
     }
 
     #[test]

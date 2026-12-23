@@ -6,20 +6,24 @@ A timed arithmetic quiz for [Precursor](https://precursor.dev): ten problems per
 
 - Operations: addition, subtraction, multiplication, division, or mixed. Levels: Easy (operands 1-9), Medium (2-19), Hard (2-49).
 - Problems are drawn with the hardware TRNG through an unbiased range function (no modulo bias). If the TRNG fails, the quiz stops with a message; it never falls back to a predictable problem.
+- The same sum never comes up twice in a session (3 + 5 and 5 + 3 count as the same).
 - Every answer is an exact integer: subtraction is never negative, division always has a divisor of at least 2 and an exact quotient (no `n / 1`, never by zero).
+- The sum is drawn in big digits, with a box per problem (filled for right, crossed for wrong) and a bar that shows the speed bonus running out.
 - Scoring per correct answer: base points by level (10/20/30), a speed bonus that shrinks to zero over 10 seconds, and +5 once the streak reaches 3. Wrong answers score 0 and reset the streak.
-- Best results are kept per (operation, level) and each metric is tracked on its own: best score, most correct, longest streak, fastest average. A weaker session never lowers a stored best. Quitting a session early records nothing.
-- The feedback screen advances by itself after 1.5 s (or on Enter).
+- Best results are kept per (operation, level) and each metric is tracked on its own: best score, most correct, longest streak, fastest average (which needs at least 8 right, so guessing fast doesn't count). A weaker session never lowers a stored best. Quitting a session early records nothing.
+- The feedback screen advances by itself after about a second, or 3.5 s after a miss so the right answer can sink in (or on Enter).
+- The results list every sum you missed. Enter starts another ten of the same.
 - The clock is paused while the app is in the background, and the app's timer stops there too.
 
 ## Keys
 
 | Screen | Keys |
 |---|---|
-| Menu | Up/Down move, Left/Right (or Enter) change operation or level, Enter on Start / Best scores, Backspace or F4 leave the app |
+| Menu | Opens on Start: Enter begins. Up/Down move, Left/Right (or Enter) change operation or level, Enter on Best scores, Backspace or F4 leave the app |
 | Answering | 0-9 and `-` type, Backspace deletes (on an empty answer it stops the session), Enter submits, F4 stops the session |
 | Feedback | Enter or Space skips ahead, F4 stops the session |
-| Results, Best scores | Enter, Space, Backspace or F4 back to the menu; Up/Down scroll the best list |
+| Results | Enter or Space plays again, Backspace or F4 back to the menu (keys are ignored for the first 0.6 s, so a held Enter can't skip the results) |
+| Best scores | Up/Down scroll, Enter, Space, Backspace or F4 back to the menu |
 
 The menu key (centre of the D-pad) is consumed by Xous and never reaches the app.
 
@@ -31,7 +35,7 @@ PDDB dictionary `mathdrill`, key `state`: one JSON blob with a `version` field h
 
 - Bests are stored in plaintext JSON in the PDDB (the PDDB itself provides encryption at rest; the app adds none).
 - Fixed 10-problem sessions; there is no session timer or custom length.
-- Layout has not been checked on a device. Renode capture not yet run: `capture.py` is written but not executed; verification so far is the hosted build, clippy, lint and host tests.
+- Layout has not been checked on a device. Renode capture not yet run: `capture.py` is written but not executed; verification so far is the hosted build, clippy, lint, host tests, and playing it in a browser build that stands in for Xous.
 - Earlier versions stored bests under `mathdrill.stats` keyed by level only; those records are ignored.
 
 ## Building
@@ -50,6 +54,7 @@ Host tests alone: `cd core && cargo test`.
 core/src/problems.rs  operations, levels, TRNG-driven generation
 core/src/scoring.rs   points, per-metric bests, stored format
 core/src/drill.rs     quiz state machine
+core/src/digits.rs    big digits made of rectangles
 src/main.rs, app.rs   GAM registration, key mapping, drawing, saving
 capture.py            Renode capture sequence (not yet run)
 ```

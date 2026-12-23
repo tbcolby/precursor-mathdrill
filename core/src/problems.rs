@@ -155,6 +155,13 @@ impl Problem {
         format!("{} {} {} = {}", self.a, self.operation.symbol(), self.b, self.answer)
     }
 
+    /// The same problem to a person: 3 + 5 and 5 + 3 are one sum.
+    pub fn same_sum(&self, o: &Problem) -> bool {
+        let swaps = matches!(self.operation, Operation::Add | Operation::Multiply);
+        self.operation == o.operation
+            && ((self.a, self.b) == (o.a, o.b) || swaps && (self.a, self.b) == (o.b, o.a))
+    }
+
     pub fn check(&self, user_answer: i32) -> bool { user_answer == self.answer }
 }
 

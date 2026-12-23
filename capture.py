@@ -17,9 +17,7 @@ def run(ctl, outdir) -> int:
             failures += 1
 
     shot("01_menu.png")
-    ctl.timed_key("Down", after=0.5)
-    ctl.timed_key("Down", after=0.5)       # Start row
-    ctl.inject_line("")                    # Enter: begin a session
+    ctl.inject_line("")                    # Enter on Start: begin a session
     ctl.sleep(1.0)
     shot("02_problem.png")
     ctl.inject_string("12")
@@ -27,8 +25,7 @@ def run(ctl, outdir) -> int:
     ctl.sleep(0.5)
     shot("03_feedback.png")
     ctl.timed_key("F4", after=1.0)         # stop the session, back to the menu
-    ctl.timed_key("Up", after=0.5)         # Difficulty
-    ctl.timed_key("Up", after=0.5)         # Operation
+    ctl.timed_key("Down", after=0.5)       # Operation
     ctl.timed_key("Right", after=0.5)
     shot("04_menu_changed.png")
     ctl.timed_key("F4", after=1.0)         # leave the app
