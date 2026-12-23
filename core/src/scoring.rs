@@ -1,5 +1,6 @@
 //! Points, best scores and the stored format.
 
+use crate::facts::Facts;
 use crate::problems::{Difficulty, Mode};
 use serde::{Deserialize, Serialize};
 
@@ -102,6 +103,9 @@ pub struct Saved {
     pub mode: Mode,
     pub difficulty: Difficulty,
     pub bests: Vec<BestEntry>,
+    /// Missing in records from before 0.3.
+    #[serde(default)]
+    pub facts: Facts,
 }
 
 impl Default for Saved {
@@ -111,6 +115,7 @@ impl Default for Saved {
             mode: Mode::Single(crate::problems::Operation::Add),
             difficulty: Difficulty::Easy,
             bests: Vec::new(),
+            facts: Facts::default(),
         }
     }
 }
@@ -252,6 +257,14 @@ mod tests {
         assert_eq!(s.best(add, Difficulty::Easy).unwrap().correct, 10);
         assert_eq!(s.best(Mode::Mixed, Difficulty::Easy).unwrap().correct, 5);
         assert!(s.best(add, Difficulty::Hard).is_none());
+    }
+
+    #[test]
+    fn records_from_before_the_tables_still_open() {
+        let old = r#"{"version":1,"mode":{"Single":"Multiply"},"difficulty":"Medium","bests":[{"mode":"Mixed","difficulty":"Easy","best":{"sessions":3,"score":150,"correct":9,"streak":7,"fastest_avg_ms":2100}}]}"#;
+        let s: Saved = serde_json::from_str(old).unwrap();
+        assert_eq!((s.mode, s.best(Mode::Mixed, Difficulty::Easy).unwrap().score), (Mode::Single(Operation::Multiply), 150));
+        assert_eq!(s.facts, Facts::default());
     }
 
     #[test]

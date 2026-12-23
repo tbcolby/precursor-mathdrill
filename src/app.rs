@@ -5,7 +5,9 @@ use gam::GlyphStyle;
 use gam::menu::{PixelColor, Point};
 use mathdrill_core::digits;
 use mathdrill_core::drill::{Drill, Field, Input, Outcome, Screen as Page};
+use mathdrill_core::facts::{self, Facts, Table, SIZE, TOP};
 use mathdrill_core::{Best, Mode, Operation, Saved, PROBLEMS_PER_SESSION};
+use precursor_appkit::date::Date;
 use precursor_appkit::keys::Key;
 use precursor_appkit::layout::ListState;
 use precursor_appkit::rng::Trng;
@@ -25,6 +27,7 @@ pub struct App {
     store: Store,
     trng: Trng,
     tt: ticktimer_server::Ticktimer,
+    wall: llio::LocalTime,
     drill: Drill,
     list: ListState,
     visible_rows: usize,
@@ -59,10 +62,10 @@ fn sample(m: Mode) -> &'static str {
 
 fn best_line(b: &Best) -> String {
     let speed = match b.fastest_avg_ms {
-        Some(ms) => secs(ms),
-        None => "-".to_string(),
+        Some(ms) => format!("   {} each", secs(ms)),
+        None => String::new(),
     };
-    format!("{} points   {}/{} right   streak {}   {} each", b.score, b.correct, PROBLEMS_PER_SESSION, b.streak, speed)
+    format!("{} points   {}/{} right   streak {}{}", b.score, b.correct, PROBLEMS_PER_SESSION, b.streak, speed)
 }
 
 impl App {
@@ -72,6 +75,7 @@ impl App {
             store,
             trng,
             tt: ticktimer_server::Ticktimer::new().expect("mathdrill: no ticktimer"),
+            wall: llio::LocalTime::new(),
             drill: Drill::new(),
             list: ListState::default(),
             visible_rows: 1,
@@ -81,6 +85,11 @@ impl App {
     }
 
     pub fn screen(&self) -> &Screen { &self.screen }
+
+    fn look_at_the_date(&mut self) {
+        let day = self.wall.get_local_time_ms().map(|ms| Date::from_epoch_ms(ms).to_days());
+        self.drill.set_today(day);
+    }
 
     fn now(&self) -> u64 { self.tt.elapsed_ms() }
 
@@ -102,6 +111,7 @@ impl App {
                 self.drill.mark_unreadable("Couldn't read saved data; not saving");
             }
         }
+        self.look_at_the_date();
         self.draw();
     }
 
@@ -157,6 +167,7 @@ impl App {
     }
 
     pub fn on_foreground(&mut self) {
+        self.look_at_the_date();
         self.drill.resume(self.now());
         self.screen.refresh_size();
         self.draw();
@@ -173,6 +184,9 @@ impl App {
         let title = match self.drill.screen {
             Page::Menu => "Math Drill".to_string(),
             Page::Best => "Best scores".to_string(),
+            Page::Table if self.drill.table == Table::Plus => "Your table: plus and minus".to_string(),
+            Page::Table => "Your table: times and divide".to_string(),
+            _ if self.drill.daily => format!("Today's ten: {}", self.drill.session.0.label().to_lowercase()),
             _ => format!("{}, {}", self.drill.session.0.label(), self.drill.session.1.label()),
         };
         let top = s.header(&title);
@@ -182,6 +196,7 @@ impl App {
             Page::Feedback => self.draw_feedback(top),
             Page::Results => self.draw_results(top),
             Page::Best => self.draw_best(top),
+            Page::Table => self.draw_table(top),
         }
         self.screen.flush();
     }
@@ -189,23 +204,50 @@ impl App {
     fn draw_menu(&mut self, top: isize) {
         let d = &self.drill;
         let bottom = self.screen.footer("↑↓ move  ←→ change  ⏎ select  Backspace quit");
+        let run = d.today.map_or(0, |t| d.saved.facts.run(t));
         let items = vec![
+            match (d.today, run) {
+                (Some(_), _) if !d.today_open() => format!("Today's ten: done, {run} in a row"),
+                (_, 0) => "Today's ten, picked for you".to_string(),
+                _ => format!("Today's ten ({run} days in a row so far)"),
+            },
             format!("Start ({PROBLEMS_PER_SESSION} problems)"),
             format!("Operation: < {} >", d.mode.label()),
             format!("Level: < {} >", d.difficulty.label()),
+            "Your table".to_string(),
             "Best scores".to_string(),
         ];
         self.list.selected = match d.field {
-            Field::Start => 0,
-            Field::Mode => 1,
-            Field::Difficulty => 2,
-            Field::Best => 3,
+            Field::Today => 0,
+            Field::Start => 1,
+            Field::Mode => 2,
+            Field::Difficulty => 3,
+            Field::Table => 4,
+            Field::Best => 5,
         };
         let s = &self.screen;
         let list_h = (s.line_height(GlyphStyle::Regular) + 4) * items.len() as isize;
         self.visible_rows = s.list(top, bottom.min(top + list_h), &items, &self.list);
-        let mut y = top + list_h + 28;
-        y += self.big(y, 84, sample(d.mode)) + 28;
+        let mut y = top + list_h + 16;
+        if let Some(today) = d.today {
+            // The last two weeks, today at the right end.
+            let (side, pitch) = (14, 22);
+            let x0 = (s.size().x - 14 * pitch + pitch - side) / 2;
+            for i in 0..14 {
+                let tl = Point::new(x0 + i * pitch, y);
+                let br = Point::new(tl.x + side, y + side);
+                if d.saved.facts.done(today - 13 + i as i64) {
+                    s.fill(tl, br, PixelColor::Dark);
+                } else {
+                    s.frame(tl, br, 1);
+                }
+                if i == 13 {
+                    s.fill(Point::new(tl.x, y + side + 3), Point::new(br.x, y + side + 4), PixelColor::Dark);
+                }
+            }
+            y += side + 22;
+        }
+        y += self.big(y, 70, sample(d.mode)) + 20;
         let small = s.line_height(GlyphStyle::Small);
         if y + 3 * small > bottom {
             return;
@@ -299,6 +341,68 @@ impl App {
         let h = s.line_height(GlyphStyle::Large);
         s.text_centered(Point::new(0, y), Point::new(w, y + h), GlyphStyle::Large, &head);
         s.text_centered(Point::new(0, y + h), Point::new(w, y + 2 * h), GlyphStyle::Regular, &more);
+        if !a.correct {
+            self.draw_dots(y + 2 * h + 14, &a.problem);
+        }
+    }
+
+    /// The sum as rows of dots, so it can be seen and not only read.
+    fn draw_dots(&self, y: isize, p: &mathdrill_core::Problem) {
+        let Some((cols, n, hollow)) = facts::dots(p) else { return };
+        let s = &self.screen;
+        let rows = n.div_ceil(cols) as isize;
+        let room = s.size().y - y - 44;
+        let pitch = (room / rows.max(1)).min(20);
+        if pitch < 9 {
+            return;
+        }
+        let x0 = (s.size().x - cols.min(n) as isize * pitch) / 2 + pitch / 2;
+        let at = |i: usize| ((x0 + (i % cols) as isize * pitch) as i32, (y + pitch / 2 + (i / cols) as isize * pitch) as i32);
+        let r = (pitch * 3 / 10).max(3) as i32;
+        s.circles((0..hollow).map(|i| (at(i), r)), 1, true);
+        s.circles((hollow..n).map(|i| (at(i), r)), 1, false);
+    }
+
+    /// A square for each sum: the better it is known, the darker.
+    fn draw_table(&self, top: isize) {
+        let s = &self.screen;
+        let d = &self.drill;
+        let f = &d.saved.facts;
+        let times = d.table == Table::Times;
+        let bottom = s.footer(if times { "Arrows look around  ⏎ plus table  Backspace back" } else { "Arrows look around  ⏎ times table  Backspace back" });
+        let cell = 25;
+        let (x0, y0) = ((s.size().x - (SIZE as isize + 1) * cell) / 2 + cell, top + 8 + cell);
+        let small = s.line_height(GlyphStyle::Small);
+        for i in 0..SIZE as isize {
+            let label = (i + 1).to_string();
+            let dy = (cell - small) / 2;
+            s.text_centered(Point::new(x0 + i * cell, y0 - cell + dy), Point::new(x0 + (i + 1) * cell, y0), GlyphStyle::Small, &label);
+            s.text_centered(Point::new(x0 - cell, y0 + i * cell + dy), Point::new(x0, y0 + (i + 1) * cell), GlyphStyle::Small, &label);
+        }
+        let mut dark = Vec::new();
+        for r in 0..SIZE {
+            for c in 0..SIZE {
+                let mark = f.mark(d.table, r + 1, c + 1);
+                // Half the side of the square for each mark.
+                let half = [1, 0, 4, 7, 9, 11][mark.min(TOP) as usize];
+                let (cx, cy) = (x0 + c as isize * cell + cell / 2, y0 + r as isize * cell + cell / 2);
+                if mark == 1 {
+                    // Missed last time: a cross.
+                    s.lines([((cx as i32 - 5, cy as i32 - 5), (cx as i32 + 5, cy as i32 + 5)), ((cx as i32 - 5, cy as i32 + 5), (cx as i32 + 5, cy as i32 - 5))], ((0, 0), (s.size().x as i32 - 1, s.size().y as i32 - 1)), 1);
+                } else {
+                    dark.push((Point::new(cx - half, cy - half), Point::new(cx + half, cy + half)));
+                }
+            }
+        }
+        s.fill_rects(dark, PixelColor::Dark);
+        let (r, c) = d.at;
+        let (cx, cy) = (x0 + (c as isize - 1) * cell, y0 + (r as isize - 1) * cell);
+        s.frame(Point::new(cx - 1, cy - 1), Point::new(cx + cell, cy + cell), 2);
+        let mut y = y0 + SIZE as isize * cell + 10;
+        let (sign, answer) = if times { ("x", r * c) } else { ("+", r + c) };
+        let how = ["not met yet", "missed last time", "shaky", "getting there", "nearly", "by heart"][f.mark(d.table, r, c).min(TOP) as usize];
+        y += s.text(y, GlyphStyle::Bold, &format!("{r} {sign} {c} = {answer}: {how}"));
+        s.para(y, bottom, GlyphStyle::Regular, &format!("{} of {} by heart. Quick, right answers darken a square.", f.by_heart(d.table), Facts::all()));
     }
 
     fn draw_results(&self, top: isize) {
@@ -326,7 +430,13 @@ impl App {
             .into_iter()
             .filter_map(|(yes, name)| yes.then_some(name))
             .collect();
-        let news = if d.first_here {
+        let news = if d.daily {
+            match d.today.map(|t| d.saved.facts.run(t)) {
+                Some(1) => "Done for today. Come back tomorrow for the next ten.".to_string(),
+                Some(n) => format!("Done for today: {n} days in a row."),
+                None => "Set the clock and your days in a row are counted.".to_string(),
+            }
+        } else if d.first_here {
             "That is the score to beat.".to_string()
         } else if !notes.is_empty() {
             format!("New best: {}", notes.join(", "))
@@ -335,6 +445,11 @@ impl App {
             format!("Your best is {best}.")
         };
         y = s.para(y, bottom, GlyphStyle::Regular, &news);
+        if !d.learned.is_empty() {
+            let sums: Vec<String> = d.learned.iter().take(3).map(|p| p.display_with_answer()).collect();
+            let more = if d.learned.len() > 3 { " and more" } else { "" };
+            y = s.para(y, bottom, GlyphStyle::Bold, &format!("Now by heart: {}{more}", sums.join(", ")));
+        }
         if !d.status.is_empty() {
             y = s.para(y, bottom, GlyphStyle::Small, &d.status);
         }

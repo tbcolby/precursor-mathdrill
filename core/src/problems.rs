@@ -234,13 +234,13 @@ mod tests {
                 match p.operation {
                     Operation::Add => assert_eq!(p.answer, p.a + p.b),
                     Operation::Subtract => {
-                        assert!(p.answer >= 0, "{:?}", p);
+                        assert!(p.answer >= 0, "{p:?}");
                         assert_eq!(p.answer, p.a - p.b);
                     }
                     Operation::Multiply => assert_eq!(p.answer, p.a * p.b),
                     Operation::Divide => {
-                        assert!(p.b >= 2, "divisor {:?}", p);
-                        assert_eq!(p.a % p.b, 0, "inexact {:?}", p);
+                        assert!(p.b >= 2, "divisor {p:?}");
+                        assert_eq!(p.a % p.b, 0, "inexact {p:?}");
                         assert_eq!(p.a / p.b, p.answer);
                         assert!(p.answer >= lo as i32 && p.answer <= hi as i32);
                     }
@@ -283,7 +283,7 @@ mod tests {
         }
         let expect = n / 9;
         for c in &counts[1..] {
-            assert!((*c as i64 - expect as i64).abs() < (expect as i64) / 10, "{:?}", counts);
+            assert!((*c as i64 - expect as i64).abs() < (expect as i64) / 10, "{counts:?}");
         }
     }
 

@@ -1,7 +1,8 @@
 //! The quiz state machine. Time is passed in (`now_ms`, monotonic), so tests
 //! are deterministic and the shell can pause the clock while backgrounded.
 
-use crate::problems::{generate_for_mode, Difficulty, Mode, Problem};
+use crate::facts::Table;
+use crate::problems::{generate_for_mode, Difficulty, Mode, Operation, Problem};
 use crate::scoring::{points, Improved, LoadError, Saved, SessionResult};
 use precursor_appkit_core::entropy::Entropy;
 
@@ -23,13 +24,16 @@ pub enum Screen {
     Feedback,
     Results,
     Best,
+    Table,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
+    Today,
     Start,
     Mode,
     Difficulty,
+    Table,
     Best,
 }
 
@@ -73,6 +77,18 @@ pub struct Drill {
     pub session: (Mode, Difficulty),
     /// The last session was the first ever for its mode and level.
     pub first_here: bool,
+    /// The running (or last) session is the day's ten. It earns no best scores: the sums are picked for you.
+    pub daily: bool,
+    /// Today, in days since 1970, if the clock is set.
+    pub today: Option<i64>,
+    /// Sums still to come in the day's ten, last first.
+    waiting: Vec<Problem>,
+    /// Sums that became known by heart in this session.
+    pub learned: Vec<Problem>,
+    /// Which table is on the screen, and the sum under the cursor.
+    pub table: Table,
+    pub at: (usize, usize),
+
     /// Selection or bests changed since the last [`Drill::take_dirty`].
     dirty: bool,
     /// Set when stored data can't be used; the shell refuses to save then.
@@ -105,6 +121,12 @@ impl Drill {
             field: Field::Start,
             session: (saved.mode, saved.difficulty),
             first_here: false,
+            daily: false,
+            today: None,
+            waiting: Vec::new(),
+            learned: Vec::new(),
+            table: Table::Plus,
+            at: (7, 8),
             mode: saved.mode,
             difficulty: saved.difficulty,
             saved,
@@ -133,10 +155,22 @@ impl Drill {
         self.mode = s.mode;
         self.difficulty = s.difficulty;
         self.saved = s;
+        self.saved.facts.sanitize();
         self.read_only = false;
         self.dirty = false;
         Ok(())
     }
+
+    /// Tell it the date. The day's ten are offered first until they are done.
+    pub fn set_today(&mut self, day: Option<i64>) {
+        self.today = day;
+        if self.screen == Screen::Menu && self.today_open() {
+            self.field = Field::Today;
+        }
+    }
+
+    /// There is a date, and today's ten are not done.
+    pub fn today_open(&self) -> bool { self.today.is_some_and(|d| !self.saved.facts.done(d)) }
 
     pub fn mark_unreadable(&mut self, msg: &str) {
         self.read_only = true;
@@ -232,6 +266,13 @@ impl Drill {
     }
 
     fn next_problem<E: Entropy + ?Sized>(&mut self, now_ms: u64, e: &mut E) {
+        if self.daily {
+            self.problem = self.waiting.pop();
+            self.answer.clear();
+            self.problem_start = now_ms;
+            self.screen = if self.problem.is_some() { Screen::Playing } else { Screen::Menu };
+            return;
+        }
         let mut next = generate_for_mode(e, self.session.0, self.session.1);
         for _ in 0..20 {
             match &next {
@@ -256,7 +297,19 @@ impl Drill {
         }
     }
 
-    fn start<E: Entropy + ?Sized>(&mut self, now_ms: u64, e: &mut E) {
+    fn start<E: Entropy + ?Sized>(&mut self, now_ms: u64, e: &mut E, daily: bool) {
+        self.daily = daily;
+        self.waiting.clear();
+        self.learned.clear();
+        if daily {
+            match self.saved.facts.choose(e, self.mode, PROBLEMS_PER_SESSION) {
+                Ok(v) => self.waiting = v,
+                Err(_) => {
+                    self.status = "Random number source failed; quiz stopped".to_string();
+                    return;
+                }
+            }
+        }
         self.session = (self.mode, self.difficulty);
         self.answered.clear();
         self.streak = 0;
@@ -283,6 +336,11 @@ impl Drill {
         let pts = points(self.session.1, correct, elapsed, self.streak);
         self.score = self.score.saturating_add(pts);
         self.total_ms = self.total_ms.saturating_add(elapsed);
+        if self.saved.facts.learn(&problem, correct, elapsed) {
+            self.learned.push(problem);
+        }
+        // Sums learned in a session that is stopped early are still learned.
+        self.dirty = true;
         self.answered.push(Answered { problem, given, correct, points: pts });
         self.feedback_start = now_ms;
         self.screen = Screen::Feedback;
@@ -296,8 +354,16 @@ impl Drill {
             avg_ms: self.avg_ms(),
         };
         let (mode, difficulty) = self.session;
-        self.first_here = self.saved.best(mode, difficulty).is_none();
-        self.improved = self.saved.record(mode, difficulty, &r);
+        if self.daily {
+            self.first_here = false;
+            self.improved = Improved::default();
+            if let Some(d) = self.today {
+                self.saved.facts.finish_day(d);
+            }
+        } else {
+            self.first_here = self.saved.best(mode, difficulty).is_none();
+            self.improved = self.saved.record(mode, difficulty, &r);
+        }
         self.results_start = now_ms;
         self.dirty = true;
         self.problem = None;
@@ -334,9 +400,23 @@ impl Drill {
                 if matches!(input, Input::Enter | Input::Char(' ')) {
                     // Another ten of the same.
                     (self.mode, self.difficulty) = self.session;
-                    self.start(now_ms, e);
+                    self.start(now_ms, e, self.daily);
                 } else if back {
                     self.screen = Screen::Menu;
+                }
+            }
+            Screen::Table => {
+                let (r, c) = self.at;
+                match input {
+                    _ if back => self.screen = Screen::Menu,
+                    Input::Up => self.at.0 = r.max(2) - 1,
+                    Input::Down => self.at.0 = (r + 1).min(crate::facts::SIZE),
+                    Input::Left => self.at.1 = c.max(2) - 1,
+                    Input::Right => self.at.1 = (c + 1).min(crate::facts::SIZE),
+                    Input::Enter | Input::Char(' ') => {
+                        self.table = if self.table == Table::Plus { Table::Times } else { Table::Plus };
+                    }
+                    _ => {}
                 }
             }
             Screen::Best => {
@@ -357,7 +437,7 @@ impl Drill {
     }
 
     fn menu<E: Entropy + ?Sized>(&mut self, input: Input, back: bool, now_ms: u64, e: &mut E) -> Outcome {
-        const ORDER: [Field; 4] = [Field::Start, Field::Mode, Field::Difficulty, Field::Best];
+        const ORDER: [Field; 6] = [Field::Today, Field::Start, Field::Mode, Field::Difficulty, Field::Table, Field::Best];
         let idx = ORDER.iter().position(|f| *f == self.field).unwrap_or(0);
         match input {
             _ if back => return Outcome::Leave,
@@ -373,7 +453,13 @@ impl Drill {
                 self.dirty = true;
             }
             Input::Enter => match self.field {
-                Field::Start => self.start(now_ms, e),
+                Field::Today => self.start(now_ms, e, true),
+                Field::Start => self.start(now_ms, e, false),
+                Field::Table => {
+                    let times = matches!(self.mode, Mode::Single(Operation::Multiply | Operation::Divide));
+                    self.table = if times { Table::Times } else { Table::Plus };
+                    self.screen = Screen::Table;
+                }
                 Field::Best => self.screen = Screen::Best,
                 _ => {}
             },
@@ -386,7 +472,6 @@ impl Drill {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::problems::Operation;
     use precursor_appkit_core::entropy::testing::{Broken, XorShift};
 
     fn started() -> (Drill, XorShift) {
@@ -643,6 +728,50 @@ mod tests {
                 assert!(d.answered[i + 1..].iter().all(|b| !a.problem.same_sum(&b.problem)), "seed {seed}");
             }
         }
+    }
+
+    #[test]
+    fn todays_ten_count_once_for_the_day_and_not_for_the_bests() {
+        let mut d = Drill::new();
+        let mut e = XorShift(9);
+        d.set_today(Some(20_000));
+        assert_eq!(d.field, Field::Today);
+        d.on_input(Input::Enter, 0, &mut e);
+        assert!(d.daily);
+        play(&mut d, &mut e, 0, &[true; 10]);
+        assert_eq!((d.screen, d.saved.facts.done(20_000), d.saved.bests.len()), (Screen::Results, true, 0));
+        assert!(d.is_dirty() && !d.today_open());
+        // Ten more are there for the asking, and the next day starts anew.
+        d.on_input(Input::Enter, 100_000, &mut e);
+        play(&mut d, &mut e, 100_000, &[false; 10]);
+        assert_eq!(d.saved.facts.days, [20_000]);
+        d.on_input(Input::Back, 200_000, &mut e);
+        d.set_today(Some(20_001));
+        assert!(d.today_open() && d.saved.facts.run(20_001) == 1);
+        // Without a clock they work all the same.
+        d.set_today(None);
+        d.field = Field::Today;
+        d.on_input(Input::Enter, 200_000, &mut e);
+        play(&mut d, &mut e, 200_000, &[true; 10]);
+        assert_eq!((d.screen, d.saved.facts.days.len()), (Screen::Results, 1));
+    }
+
+    #[test]
+    fn the_table_moves_and_turns() {
+        let mut d = Drill::new();
+        let mut e = XorShift(9);
+        d.field = Field::Table;
+        d.on_input(Input::Enter, 0, &mut e);
+        assert_eq!((d.screen, d.table), (Screen::Table, Table::Plus));
+        for _ in 0..20 {
+            d.on_input(Input::Up, 0, &mut e);
+            d.on_input(Input::Right, 0, &mut e);
+        }
+        assert_eq!(d.at, (1, 12));
+        d.on_input(Input::Enter, 0, &mut e);
+        assert_eq!(d.table, Table::Times);
+        d.on_input(Input::Delete, 0, &mut e);
+        assert_eq!(d.screen, Screen::Menu);
     }
 
     #[test]
