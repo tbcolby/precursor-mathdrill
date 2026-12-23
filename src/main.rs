@@ -49,12 +49,16 @@ fn main() -> ! {
     store::watch_bases(xous::connect(sid).unwrap(), AppOp::BasisChanged.to_usize().unwrap());
     let pump = pump::Pump::spawn(xous::connect(sid).unwrap(), AppOp::Tick.to_usize().unwrap(), 500);
 
-    let mut app = app::App::new(reg.screen, store, trng);
+    let mut app = app::App::new(reg.screen.buffered(), store, trng);
 
     loop {
         let msg = xous::receive_message(sid).unwrap();
         match FromPrimitive::from_usize(msg.body.id()) {
-            Some(AppOp::Redraw) => app.draw(),
+            Some(AppOp::Redraw) => {
+                // GAM asks when something else has been on the screen.
+                app.screen().invalidate();
+                app.draw();
+            }
             Some(AppOp::Rawkeys) => xous::msg_scalar_unpack!(msg, k1, k2, k3, k4, {
                 for key in keys::decode_rawkeys([k1, k2, k3, k4]) {
                     if app.on_key(key) == app::Action::Leave {
@@ -65,6 +69,7 @@ fn main() -> ! {
                 if app.wants_tick() { pump.run() } else { pump.stop() }
             }),
             Some(AppOp::FocusChange) => xous::msg_scalar_unpack!(msg, code, _, _, _, {
+                app.screen().invalidate();
                 match kit::focus_state(code) {
                     gam::FocusState::Foreground => {
                         app.on_foreground();

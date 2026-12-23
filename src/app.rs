@@ -188,7 +188,7 @@ impl App {
 
     fn draw_menu(&mut self, top: isize) {
         let d = &self.drill;
-        let bottom = self.screen.footer("↑↓ move  ←→ change  ⏎ select  ⌫ quit");
+        let bottom = self.screen.footer("↑↓ move  ←→ change  ⏎ select  Backspace quit");
         let items = vec![
             format!("Start ({PROBLEMS_PER_SESSION} problems)"),
             format!("Operation: < {} >", d.mode.label()),
@@ -266,7 +266,7 @@ impl App {
     fn draw_playing(&self, top: isize) {
         let d = &self.drill;
         let s = &self.screen;
-        s.footer("0-9 type  ⏎ answer  ⌫ delete  F4 stop");
+        s.footer("0-9 type  ⏎ answer  Backspace delete  F4 stop");
         let mut y = self.draw_top(top);
         if let Some(p) = &d.problem {
             y += self.big(y, 70, p.display().trim_end_matches(" = ?")) + 30;
@@ -304,7 +304,7 @@ impl App {
     fn draw_results(&self, top: isize) {
         let d = &self.drill;
         let s = &self.screen;
-        let bottom = s.footer("⏎ again  ⌫ menu");
+        let bottom = s.footer("⏎ again  Backspace menu");
         let right = d.correct_count();
         let mut y = top + 8;
         y += self.progress(y) + 8;
@@ -357,7 +357,7 @@ impl App {
     }
 
     fn draw_best(&mut self, top: isize) {
-        let bottom = self.screen.footer("↑↓ scroll  ⌫ back");
+        let bottom = self.screen.footer("↑↓ scroll  Backspace back");
         let entries = self.drill.saved.sorted();
         if entries.is_empty() {
             self.screen.para(top, bottom, GlyphStyle::Regular, "No scores yet. Finish ten problems and they appear here.");
